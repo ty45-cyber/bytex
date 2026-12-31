@@ -1,0 +1,98 @@
+name: Hackathon evidence (fork only, not for upstream PRs)
+
+# Fork-only helper: runs the reproducible evidence for hackathon PRs and uploads
+# logs/results as artifacts. Not part of any pull request to BYTEX-TRADE/bytex.
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch in this fork to check out (e.g. hackathon/roc-acceleration-strategy)"
+        required: true
+        type: string
+      mode:
+        description: "Evidence to produce"
+        required: true
+        type: choice
+        options:
+          - strategy-backtest
+          - sandbox-okx
+          - live-venues
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout requested branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Versions
+        run: |
+          dotnet --version
+          git rev-parse HEAD
+          date -u +%Y-%m-%dT%H:%M:%SZ
+
+      - name: Strategy backtest (validate, catalog, run twice, compare)
+        if: inputs.mode == 'strategy-backtest'
+        shell: bash
+        run: |
+          set -uo pipefail
+          DIR=$(ls -d examples/community/*roc-acceleration)
+          echo "strategy dir: $DIR"
+          mkdir -p evidence
+          dotnet run --project src/Bytex.Cli -- documents validate --document "$DIR/strategy.json" 2>&1 | tee evidence/validate.log
+          dotnet run --project examples/Bytex.Examples -- write-sample-catalog "$DIR/catalog" 20000 2>&1 | tee evidence/catalog.log
+          dotnet run --project src/Bytex.Cli -- backtest --config "$DIR/backtest.json" --output "$DIR/reports-run1" 2>&1 | tee evidence/backtest1.log
+          dotnet run --project src/Bytex.Cli -- backtest --config "$DIR/backtest.json" --output "$DIR/reports-run2" 2>&1 | tee evidence/backtest2.log
+          find . -name result.json -path '*reports-run*' -print
+          R1=$(find . -name result.json -path '*reports-run1*' | head -1)
+          R2=$(find . -name result.json -path '*reports-run2*' | head -1)
+          echo "run1=$R1 run2=$R2"
+          if [ -n "$R1" ] && [ -n "$R2" ]; then
+            cp "$R1" evidence/result.json
+            diff -q "$R1" "$R2" && echo "DETERMINISM: identical" | tee evidence/determinism.txt || echo "DETERMINISM: DIFFERS" | tee evidence/determinism.txt
+            python3 -c "import json,sys; d=json.load(open('evidence/result.json')); print(json.dumps(d, indent=1)[:4000])" | tee evidence/result-summary.txt
+          fi
+
+      - name: OKX sandbox on live prices (10 minutes, then SIGINT)
+        if: inputs.mode == 'sandbox-okx'
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p evidence
+          dotnet build src/Bytex.Cli 2>&1 | tee evidence/build.log
+          dotnet build examples/Bytex.Examples 2>&1 | tee -a evidence/build.log
+          DLL=$(find src/Bytex.Cli/bin -name 'bytex.dll' -o -name 'Bytex.Cli.dll' | head -1)
+          echo "cli dll: $DLL"
+          timeout -s INT -k 30 600 dotnet "$DLL" --plugins examples/Bytex.Examples/bin/Debug/net10.0 run --config examples/configs/sandbox-okx-ema-cross.json 2>&1 | tee evidence/sandbox-okx.log || true
+          wc -l evidence/sandbox-okx.log; tail -50 evidence/sandbox-okx.log
+
+      - name: EMA backtest + live venue check
+        if: inputs.mode == 'live-venues'
+        shell: bash
+        env:
+          BYTEX_LIVE_VENUE_TESTS: "1"
+        run: |
+          set -uo pipefail
+          mkdir -p evidence
+          dotnet run --project examples/Bytex.Examples -- backtest-ema-cross 2>&1 | tee evidence/ema-backtest.log
+          dotnet test tests/Bytex.Adapters.Tests --filter "FullyQualifiedName~Live" 2>&1 | tee evidence/live-venues.log || true
+          tail -60 evidence/live-venues.log
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-${{ inputs.mode }}
+          path: evidence/
+          if-no-files-found: ignore
